@@ -1,0 +1,18 @@
+[package]
+name = "arctypon-abi"
+description = "Host-kernel shared memory layout and KAL capability contract for Arctypon OS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+arctypon-types = { path = "../arctypon-types" }
+bitflags = { version = "2.9", default-features = false }
+ostd-pod = "0.4.0"
+static_assertions = "=1.1.0"
+zerocopy = { version = "0.8.34", features = ["derive"] }
+
+[lints]
+workspace = true

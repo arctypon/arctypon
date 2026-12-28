@@ -1,0 +1,22 @@
+[package]
+name = "arctypon-core"
+description = "Actor model and allocator-generic Mailbox for Arctypon OS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["actor", "mailbox", "no-std", "os"]
+categories = ["no-std", "concurrency"]
+
+[dependencies]
+arctypon-types = { path = "../arctypon-types" }
+arctypon-abi = { path = "../arctypon-abi" }
+postcard = { version = "=1.1.3", default-features = false }
+serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
+
+[features]
+nightly = []
+
+[lints]
+workspace = true

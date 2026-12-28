@@ -1,0 +1,31 @@
+[package]
+name = "arctypon"
+description = "Open-source no_std actor kernel in Rust, built on Asterinas OSTD/OSDK"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["actor", "kernel", "no-std", "os", "asterinas"]
+categories = ["no-std", "os"]
+
+[dependencies]
+ostd = { workspace = true }
+arctypon-core = { workspace = true, features = ["nightly"] }
+arctypon-types = { path = "../crates/arctypon-types" }
+arctypon-sim = { path = "../crates/arctypon-sim" }
+arctypon-abi = { path = "../crates/arctypon-abi" }
+arctypon-runtime = { path = "../crates/arctypon-runtime", features = ["compiler"] }
+arctypon-save = { path = "../crates/arctypon-save" }
+arctypon-hud = { path = "../crates/arctypon-hud" }
+arctypon-proof = { path = "../crates/arctypon-proof" }
+embedded-graphics-core = "0.4"
+osdk-frame-allocator = "0.19.0"
+postcard = { version = "=1.1.3", default-features = false, features = ["alloc"] }
+
+# POD 宏与底层 zerocopy
+ostd-pod = "0.4.0"
+zerocopy = { version = "0.8.34", features = ["derive"] }
+
+[lints]
+workspace = true

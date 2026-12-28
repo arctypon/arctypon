@@ -1,0 +1,11 @@
+[package]
+name = "arctypon-bindgen"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+arctypon-abi = { path = "../arctypon-abi" }
+
+[lints]
+workspace = true

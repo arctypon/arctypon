@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/arctypon-runtime",
+    "crates/arctypon-abi",
+    "crates/arctypon-core",
+     "crates/arctypon-sim",
+      "crates/arctypon-types",
+      "crates/arctypon-save",
+      "crates/arctypon-hud",
+      "crates/arctypon-proof",
+      "crates/arctypon-ui-gate",
+      "crates/arctypon-bindgen",
+       "kernel",
+       "xtask",
+       ]
+exclude = ["crates/arctyperaft-client", "arctypon-bridge"]
+
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/arctypon/arctypon"
+authors = ["靈月夜 (Luna-night)"]
+
+[workspace.dependencies]
+arctypon-core = { path = "crates/arctypon-core", version = "0.0.0" }
+ostd = "0.19.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+wildcard_enum_match_arm = "deny"
+match_wildcard_for_single_variants = "deny"
+unwrap_used = "deny"
+expect_used = "deny"

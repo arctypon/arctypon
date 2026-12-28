@@ -1,0 +1,28 @@
+[package]
+name = "arctypon-runtime"
+description = "Actor scheduler and deterministic Rhai Grain VM sandbox for Arctypon OS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+# 僅在宿主機測試或離線工具鏈啟用，暴露 `compile_source` 編譯方法
+compiler = []
+
+[dependencies]
+arctypon-abi = { path = "../arctypon-abi" }
+arctypon-types = { path = "../arctypon-types" }
+rhai = { version = "1.27", default-features = false, features = [
+    "no_std",
+    "grain",
+    "only_i64",
+    "no_float",
+    "no_time",
+    "compact_str",
+] }
+
+[lints]
+workspace = true

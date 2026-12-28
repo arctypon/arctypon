@@ -1,0 +1,21 @@
+[package]
+name = "xtask"
+description = "Host-side offline compiler and .apack datapack builder for Arctypon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+arctypon-abi = { path = "../crates/arctypon-abi" }
+arctypon-core = { path = "../crates/arctypon-core" }
+arctypon-runtime = { path = "../crates/arctypon-runtime", features = ["compiler"] }
+arctypon-save = { path = "../crates/arctypon-save" }
+arctypon-sim = { path = "../crates/arctypon-sim" }
+arctypon-types = { path = "../crates/arctypon-types" }
+arctypon-proof = { path = "../crates/arctypon-proof" }
+arctypon-bindgen = { path = "../crates/arctypon-bindgen" }
+
+[lints]
+workspace = true

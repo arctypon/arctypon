@@ -1,0 +1,14 @@
+[package]
+name = "arctypon-hud"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# arctypon-types = { path = "../arctypon-types" }
+# arctypon-sim = { path = "../arctypon-sim" }
+# 若本機已配置 mirui 0.64 離線快取，可取消下方註解直接啟用完整 mirui ECS/DSL 管線：
+# mirui = { version = "0.64", default-features = false }
+
+ [lints]
+workspace = true

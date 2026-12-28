@@ -1,0 +1,20 @@
+# Rust & Cargo build artifacts (including target/rapx, target/osdk, and offline capsule outputs)
+target/
+**/*.rs.bk
+*.pdb
+*.txt
+
+# Arctypon offline compiled capsules, proof bundles, snapshots & temporary backup files
+*.apack
+*.rgrn
+*.proofhttps://github.com/orgs/arctypon/repositories?q=template:true%20archived:false
+*.arctsave
+*.hmod/
+*.bak
+ai_dev/docs/bak/
+
+# Local toolchain overrides & IDE / OS metadata
+kernel/rust-toolchain.toml
+.vscode/
+.idea/
+.DS_Store

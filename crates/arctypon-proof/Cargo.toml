@@ -1,0 +1,16 @@
+[package]
+name = "arctypon-proof"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+# 未來接線真實 sp1-verifier 時啟用此 feature，避免預設污染核心 Cargo.lock
+zk-sp1 = []
+
+[dependencies]
+arctypon-abi = { path = "../arctypon-abi" }
+
+[lints]
+workspace = true
