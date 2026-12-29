@@ -19,6 +19,12 @@ arctypon-bindgen = { path = "../crates/arctypon-bindgen" }
 arctypon-capsule = { path = "../crates/arctypon-capsule", features = ["pqc-mldsa"] }
 sha2 = { version = "0.11.3", default-features = false }
 blake3 = { version = "1.8", default-features = false }
+rhai = { version = "1.28", default-features = false, features = [
+    "std",
+    "only_i64",
+    "no_float",
+] }
+
 
 
 [lints]

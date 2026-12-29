@@ -72,6 +72,8 @@ fn main() -> ExitCode {
         "gate" => run_gate(&args[1..]),
         "capsule" => run_capsule(&args[1..]),
         "release" => run_release(&args[1..]),
+        "script" => run_script(&args[1..]),
+
         "--help" | "-h" => {
             print_usage();
             Ok(())
@@ -633,6 +635,12 @@ fn parse_capability_flags(raw: &str) -> Result<CapabilityMask, String> {
             "EXEC_GRAIN" => CapabilityMask::EXEC_GRAIN,
             "EMIT_LOG" => CapabilityMask::EMIT_LOG,
             "SAVE_SNAPSHOT" => CapabilityMask::SAVE_SNAPSHOT,
+            "DRIVER_CLAIM" => CapabilityMask::DRIVER_CLAIM,
+            "MMIO_MAP" => CapabilityMask::MMIO_MAP,
+            "PIO_GRANT" => CapabilityMask::PIO_GRANT,
+            "DMA_MAP" => CapabilityMask::DMA_MAP,
+            "IRQ_BIND" => CapabilityMask::IRQ_BIND,
+
             other => return Err(format!("未知的 CapabilityMask 權限名稱: {other}")),
         };
         mask |= flag;
@@ -1453,6 +1461,9 @@ fn run_capsule(args: &[String]) -> Result<(), String> {
 }
 
 fn run_release(args: &[String]) -> Result<(), String> {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("無法定位工作區根目錄")?;
     let mut dist_dir = PathBuf::from("target/release-dist");
     let mut verify_only = false;
 
@@ -1495,10 +1506,11 @@ fn run_release(args: &[String]) -> Result<(), String> {
 
     let mut staged_files: Vec<(String, Vec<u8>)> = Vec::new();
     for (src_rel, dst_name) in candidate_artifacts {
-        let src_path = Path::new(src_rel);
+        let src_path = workspace_root.join(src_rel);
         if src_path.exists() && src_path.is_file() {
             let data =
-                fs::read(src_path).map_err(|e| format!("讀取產物 {:?} 失敗: {e}", src_path))?;
+                fs::read(&src_path).map_err(|e| format!("讀取產物 {:?} 失敗: {e}", src_path))?;
+
             let dst_path = bin_dir.join(dst_name);
             fs::write(&dst_path, &data)
                 .map_err(|e| format!("複製產物至 {:?} 失敗: {e}", dst_path))?;
@@ -1584,6 +1596,295 @@ fn run_release(args: &[String]) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn validate_workspace_rel_path(rel_str: &str) -> Result<PathBuf, Box<rhai::EvalAltResult>> {
+    let p = Path::new(rel_str);
+    if p.is_absolute() || rel_str.contains("..") {
+        return Err(Box::new(rhai::EvalAltResult::ErrorRuntime(
+            format!("安全拒絕：僅允許工作區相對路徑且禁止 '..' -> {rel_str}").into(),
+            rhai::Position::NONE,
+        )));
+    }
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.parent().ok_or_else(|| {
+        Box::new(rhai::EvalAltResult::ErrorRuntime(
+            "無法定位工作區根目錄".into(),
+            rhai::Position::NONE,
+        ))
+    })?;
+    if p.as_os_str().is_empty() || rel_str == "." {
+        Ok(workspace_root.to_path_buf())
+    } else {
+        Ok(workspace_root.join(p))
+    }
+}
+
+fn build_xtask_rhai_engine() -> rhai::Engine {
+    let mut engine = rhai::Engine::new();
+    engine.set_max_operations(50_000);
+    engine.set_max_call_levels(16);
+
+    engine.register_fn("log", |msg: &str| {
+        println!("{msg}");
+    });
+
+    engine.register_fn(
+        "grain_compile",
+        |src: &str, out: &str, caps: &str| -> Result<(), Box<rhai::EvalAltResult>> {
+            let src_p = validate_workspace_rel_path(src)?;
+            let out_p = validate_workspace_rel_path(out)?;
+            run_grain(&[
+                "--input".to_string(),
+                src_p.to_string_lossy().into_owned(),
+                "--output".to_string(),
+                out_p.to_string_lossy().into_owned(),
+                "--caps".to_string(),
+                caps.to_string(),
+                "--verify".to_string(),
+            ])
+            .map_err(|e| {
+                Box::new(rhai::EvalAltResult::ErrorRuntime(
+                    e.into(),
+                    rhai::Position::NONE,
+                ))
+            })
+        },
+    );
+
+    engine.register_fn(
+        "capsule_seal",
+        |rgrn: &str, out: &str, caps: &str, epoch: i64| -> Result<(), Box<rhai::EvalAltResult>> {
+            let rgrn_p = validate_workspace_rel_path(rgrn)?;
+            let out_p = validate_workspace_rel_path(out)?;
+            let epoch_u32 = u32::try_from(epoch).map_err(|_| {
+                Box::new(rhai::EvalAltResult::ErrorRuntime(
+                    "epoch 必須為非負 u32 整數".into(),
+                    rhai::Position::NONE,
+                ))
+            })?;
+            run_capsule(&[
+                "--rgrn".to_string(),
+                rgrn_p.to_string_lossy().into_owned(),
+                "--output".to_string(),
+                out_p.to_string_lossy().into_owned(),
+                "--caps".to_string(),
+                caps.to_string(),
+                "--epoch".to_string(),
+                epoch_u32.to_string(),
+            ])
+            .map_err(|e| {
+                Box::new(rhai::EvalAltResult::ErrorRuntime(
+                    e.into(),
+                    rhai::Position::NONE,
+                ))
+            })
+        },
+    );
+
+    engine.register_fn(
+        "assert_bit_exact",
+
+        |file_a: &str, file_b: &str| -> Result<(), Box<rhai::EvalAltResult>> {
+            let pa = validate_workspace_rel_path(file_a)?;
+            let pb = validate_workspace_rel_path(file_b)?;
+            let bytes_a = fs::read(&pa).map_err(|e| {
+                Box::new(rhai::EvalAltResult::ErrorRuntime(
+                    format!("讀取 {:?} 失敗: {e}", pa).into(),
+                    rhai::Position::NONE,
+                ))
+            })?;
+            let bytes_b = fs::read(&pb).map_err(|e| {
+                Box::new(rhai::EvalAltResult::ErrorRuntime(
+                    format!("讀取 {:?} 失敗: {e}", pb).into(),
+                    rhai::Position::NONE,
+                ))
+            })?;
+            let hash_a = fnv1a_64(&bytes_a);
+            let hash_b = fnv1a_64(&bytes_b);
+            if hash_a != hash_b || bytes_a != bytes_b {
+                return Err(Box::new(rhai::EvalAltResult::ErrorRuntime(
+                    format!(
+                        "雙次構建位元級比對失敗: {file_a} ({hash_a:#018x}) != {file_b} ({hash_b:#018x})"
+                    )
+                    .into(),
+                    rhai::Position::NONE,
+                )));
+            }
+            println!(
+                "   • [Rhai-Xtask] 雙次構建位元級雜湊比對通過: {file_a} == {file_b} ({hash_a:#018x})"
+            );
+            Ok(())
+        },
+    );
+
+    engine.register_fn(
+        "prove_bundle",
+        |rgrn: &str, out: &str| -> Result<(), Box<rhai::EvalAltResult>> {
+            let rgrn_p = validate_workspace_rel_path(rgrn)?;
+            let out_p = validate_workspace_rel_path(out)?;
+            run_prove(&[
+                "--rgrn".to_string(),
+                rgrn_p.to_string_lossy().into_owned(),
+                "--output".to_string(),
+                out_p.to_string_lossy().into_owned(),
+            ])
+            .map_err(|e| {
+                Box::new(rhai::EvalAltResult::ErrorRuntime(
+                    e.into(),
+                    rhai::Position::NONE,
+                ))
+            })
+        },
+    );
+
+    engine.register_fn(
+        "bindgen_hmod",
+        |rgrn: &str, out: &str| -> Result<(), Box<rhai::EvalAltResult>> {
+            let rgrn_p = validate_workspace_rel_path(rgrn)?;
+            let out_p = validate_workspace_rel_path(out)?;
+            run_bindgen(&[
+                "--rgrn".to_string(),
+                rgrn_p.to_string_lossy().into_owned(),
+                "--output".to_string(),
+                out_p.to_string_lossy().into_owned(),
+            ])
+            .map_err(|e| {
+                Box::new(rhai::EvalAltResult::ErrorRuntime(
+                    e.into(),
+                    rhai::Position::NONE,
+                ))
+            })
+        },
+    );
+
+    engine.register_fn(
+        "release_pack",
+        |dist_dir: &str, verify: bool| -> Result<(), Box<rhai::EvalAltResult>> {
+            let dist_p = validate_workspace_rel_path(dist_dir)?;
+            let mut args = vec![
+                "--dist-dir".to_string(),
+                dist_p.to_string_lossy().into_owned(),
+            ];
+            if verify {
+                args.push("--verify".to_string());
+            }
+            run_release(&args).map_err(|e| {
+                Box::new(rhai::EvalAltResult::ErrorRuntime(
+                    e.into(),
+                    rhai::Position::NONE,
+                ))
+            })
+        },
+    );
+
+    engine.register_fn(
+        "cargo_toolchain",
+        |toolchain: &str, sub_args: &str, subdir: &str| -> Result<(), Box<rhai::EvalAltResult>> {
+            let workdir = validate_workspace_rel_path(subdir)?;
+            let split_args: Vec<&str> = sub_args.split_whitespace().collect();
+            run_toolchain_cargo(toolchain, &split_args, &workdir).map_err(|e| {
+                Box::new(rhai::EvalAltResult::ErrorRuntime(
+                    e.into(),
+                    rhai::Position::NONE,
+                ))
+            })
+        },
+    );
+
+    engine
+}
+
+fn execute_layered_rhai_recipe(
+    base_script: &Path,
+    patch_scripts: &[PathBuf],
+) -> Result<(), String> {
+    let engine = build_xtask_rhai_engine();
+    let base_src = fs::read_to_string(base_script)
+        .map_err(|e| format!("讀取基礎配方 {:?} 失敗: {e}", base_script))?;
+    let mut combined_ast = engine
+        .compile(&base_src)
+        .map_err(|e| format!("編譯基礎配方 {:?} 失敗: {e}", base_script))?;
+
+    // 多層覆寫與外科手術式函數補丁（Multi-Layered Functions + Hot Patching）
+    for patch_path in patch_scripts {
+        let patch_src = fs::read_to_string(patch_path)
+            .map_err(|e| format!("讀取補丁配方 {:?} 失敗: {e}", patch_path))?;
+        let mut patch_ast = engine
+            .compile(&patch_src)
+            .map_err(|e| format!("編譯補丁配方 {:?} 失敗: {e}", patch_path))?;
+        patch_ast.clear_statements();
+        combined_ast += patch_ast;
+    }
+
+    let mut scope = rhai::Scope::new();
+    engine
+        .call_fn::<()>(&mut scope, &combined_ast, "main", ())
+        .map_err(|e| format!("執行 Rhai 建置配方失敗: {e}"))?;
+    Ok(())
+}
+
+fn run_script(args: &[String]) -> Result<(), String> {
+    let mut base_script: Option<PathBuf> = None;
+    let mut patch_scripts: Vec<PathBuf> = Vec::new();
+    let mut watch_mode = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--patch" | "-p" => {
+                i += 1;
+                let val = args.get(i).ok_or("--patch 缺少覆寫配方 .rhai 路徑")?;
+                patch_scripts.push(PathBuf::from(val));
+            }
+            "--watch" | "-w" => {
+                watch_mode = true;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            other if !other.starts_with('-') && base_script.is_none() => {
+                base_script = Some(PathBuf::from(other));
+            }
+            other => return Err(format!("未知參數: {other}")),
+        }
+        i += 1;
+    }
+    let script_path = base_script
+        .ok_or("必須指定基礎配方路徑，例如: cargo xtask script xtask/xtask_gate.rhai")?;
+    execute_layered_rhai_recipe(&script_path, &patch_scripts)?;
+    if watch_mode {
+        println!(
+            "👀 [Rhai-Xtask Hot-Reload] 正在監聽 {:?} 與補丁變更（按 Ctrl+C 結束）...",
+            script_path
+        );
+        let mut last_stamp = collect_recipe_mtime(&script_path, &patch_scripts);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let current_stamp = collect_recipe_mtime(&script_path, &patch_scripts);
+            if current_stamp != last_stamp {
+                last_stamp = current_stamp;
+                println!("🔄 [Rhai-Xtask Hot-Reload] 偵測到配方變更，重新編譯 AST 並熱重載...");
+                if let Err(err) = execute_layered_rhai_recipe(&script_path, &patch_scripts) {
+                    eprintln!("⚠️ 熱重載執行失敗: {err}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn collect_recipe_mtime(base: &Path, patches: &[PathBuf]) -> Option<std::time::SystemTime> {
+    let mut latest = fs::metadata(base).ok()?.modified().ok()?;
+    for p in patches {
+        if let Ok(meta) = fs::metadata(p)
+            && let Ok(m) = meta.modified()
+            && m > latest
+        {
+            latest = m;
+        }
+    }
+    Some(latest)
 }
 
 fn verify_release_manifest(
@@ -1788,5 +2089,20 @@ mod tests {
         assert!(verify_release_manifest(&bin_dir, &sha_manifest, &b3_manifest).is_err());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn rhai_xtask_layered_ast_hot_patch_verified() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir.parent().unwrap();
+        let gate_recipe = manifest_dir.join("xtask_gate.rhai");
+        let fast_patch = manifest_dir.join("xtask_fast.rhai");
+        if !gate_recipe.exists() || !fast_patch.exists() {
+            return;
+        }
+
+        // 使用多層補丁（skip QEMU）執行完整雙膠囊（step_capsule + cdbus_driver）雙次構建與發布清單驗證
+        execute_layered_rhai_recipe(&gate_recipe, &[fast_patch]).unwrap();
+        assert!(workspace_root.join("target/cdbus_driver.acaps").exists());
     }
 }

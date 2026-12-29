@@ -15,7 +15,7 @@ compiler = []
 [dependencies]
 arctypon-abi = { path = "../arctypon-abi" }
 arctypon-types = { path = "../arctypon-types" }
-rhai = { version = "1.27", default-features = false, features = [
+rhai = { version = "1.28", default-features = false, features = [
     "no_std",
     "grain",
     "only_i64",
