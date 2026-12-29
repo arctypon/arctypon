@@ -6,11 +6,12 @@ license = "MIT OR Apache-2.0"
 
 [features]
 default = []
-# 未來接線真實 sp1-verifier 時啟用此 feature，避免預設污染核心 Cargo.lock
-zk-sp1 = []
+# 啟用真實 sp1-verifier 純 Rust no_std 密碼學後端（Groth16 / Plonk）
+zk-sp1 = ["dep:sp1-verifier"]
 
 [dependencies]
 arctypon-abi = { path = "../arctypon-abi" }
+sp1-verifier = { version = "6.8.1", default-features = false, optional = true }
 
 [lints]
 workspace = true

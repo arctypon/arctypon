@@ -6,6 +6,8 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
+#[cfg(feature = "zk-sp1")]
+extern crate alloc;
 
 use arctypon_abi::CapabilityMask;
 
@@ -298,6 +300,42 @@ pub struct Sp1NoStdVerifier<'a> {
     pub plonk_vk: &'a [u8],
 }
 
+impl<'a> Sp1NoStdVerifier<'a> {
+    /// 使用指定驗證密鑰建立 `Sp1NoStdVerifier`。
+    #[inline]
+    pub const fn new(groth16_vk: &'a [u8], plonk_vk: &'a [u8]) -> Self {
+        Self {
+            groth16_vk,
+            plonk_vk,
+        }
+    }
+
+    /// 建立綁定 `sp1-verifier` 官方內建 Groth16 與 Plonk 驗證密鑰的生產級驗證器。
+    #[cfg(feature = "zk-sp1")]
+    #[inline]
+    pub fn with_builtin_sp1_vks() -> Self {
+        Self {
+            groth16_vk: &sp1_verifier::GROTH16_VK_BYTES,
+            plonk_vk: &sp1_verifier::PLONK_VK_BYTES,
+        }
+    }
+}
+
+#[cfg(feature = "zk-sp1")]
+fn format_vkey_hex(vkey_hash: &[u8; 32]) -> alloc::string::String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = alloc::string::String::with_capacity(66);
+    out.push_str("0x");
+    let mut i = 0;
+    while i < 32 {
+        let byte = vkey_hash[i];
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+        i += 1;
+    }
+    out
+}
+
 impl ZkProofVerifier for Sp1NoStdVerifier<'_> {
     fn verify_cryptographic_proof(
         &self,
@@ -311,6 +349,7 @@ impl ZkProofVerifier for Sp1NoStdVerifier<'_> {
             return Err(ProofVerifyError::RgrnHashMismatch);
         }
         let _ = vkey_hash;
+
         match backend {
             ProofBackendKind::HashAttestedOnly => Ok(()),
             ProofBackendKind::Sp1Groth16 => {
@@ -319,8 +358,14 @@ impl ZkProofVerifier for Sp1NoStdVerifier<'_> {
                 }
                 #[cfg(feature = "zk-sp1")]
                 {
-                    // 對接 sp1_verifier::Groth16Verifier::verify(proof_bytes, public_values, vkey_hash, self.groth16_vk)
-                    return Ok(());
+                    let vk_hex = format_vkey_hex(vkey_hash);
+                    sp1_verifier::Groth16Verifier::verify(
+                        proof_bytes,
+                        public_values,
+                        &vk_hex,
+                        self.groth16_vk,
+                    )
+                    .map_err(|_| ProofVerifyError::CryptographicVerificationFailed)
                 }
                 #[cfg(not(feature = "zk-sp1"))]
                 {
@@ -333,8 +378,14 @@ impl ZkProofVerifier for Sp1NoStdVerifier<'_> {
                 }
                 #[cfg(feature = "zk-sp1")]
                 {
-                    // 對接 sp1_verifier::PlonkVerifier::verify(proof_bytes, public_values, vkey_hash, self.plonk_vk)
-                    return Ok(());
+                    let vk_hex = format_vkey_hex(vkey_hash);
+                    sp1_verifier::PlonkVerifier::verify(
+                        proof_bytes,
+                        public_values,
+                        &vk_hex,
+                        self.plonk_vk,
+                    )
+                    .map_err(|_| ProofVerifyError::CryptographicVerificationFailed)
                 }
                 #[cfg(not(feature = "zk-sp1"))]
                 {
@@ -491,4 +542,91 @@ mod tests {
         );
         assert_eq!(escalated, Err(ProofVerifyError::InsufficientCapabilities));
     }
+}
+
+#[test]
+#[cfg(feature = "zk-sp1")]
+fn sp1_builtin_bn254_verifier_rejects_forged_groth16_and_plonk_proofs() {
+    let verifier = Sp1NoStdVerifier::with_builtin_sp1_vks();
+    assert!(!verifier.groth16_vk.is_empty());
+    assert!(!verifier.plonk_vk.is_empty());
+
+    let trusted_vk = [0xABu8; 32];
+    let target_rgrn_hash = 0xa5e3_ed83_a7f6_b27c;
+    let signed_caps = CapabilityMask::EXEC_GRAIN | CapabilityMask::READ_TICK;
+    let pv = CapsulePublicValues {
+        rgrn_fnv1a: target_rgrn_hash,
+        signed_caps: signed_caps.bits(),
+        initial_state_hash: 0x0d2a_e4c4_31b6_beae,
+        final_state_hash: 0xd12b_650f_b7c3_51ec,
+        step_count: 2,
+        reserved: 0,
+    };
+    let pv_bytes = pv.to_bytes();
+
+    // 1. 偽造一組 260-byte 的 Groth16 證明負載
+    let mut forged_groth16 = [0x11u8; 260];
+    forged_groth16[0..4].copy_from_slice(&trusted_vk[0..4]);
+
+    let g16_header = ProofBundleHeader {
+        version: PROOF_BUNDLE_VERSION,
+        backend: ProofBackendKind::Sp1Groth16,
+        flags: 0,
+        vkey_hash: trusted_vk,
+        rgrn_fnv1a: target_rgrn_hash,
+        max_granted_caps: signed_caps.bits(),
+        proof_len: forged_groth16.len() as u32,
+        public_values_len: PUBLIC_VALUES_SIZE as u32,
+    };
+    let mut g16_bundle = alloc::vec::Vec::new();
+    g16_bundle.extend_from_slice(&g16_header.to_bytes());
+    g16_bundle.extend_from_slice(&forged_groth16);
+    g16_bundle.extend_from_slice(&pv_bytes);
+
+    let g16_view = ProofBundleView::from_bytes(&g16_bundle).expect("header must parse");
+    let g16_res = verify_capsule_bundle(
+        &g16_view,
+        target_rgrn_hash,
+        CapabilityMask::EXEC_GRAIN,
+        signed_caps,
+        &[trusted_vk],
+        &verifier,
+    );
+    assert_eq!(
+        g16_res,
+        Err(ProofVerifyError::CryptographicVerificationFailed)
+    );
+
+    // 2. 偽造一組 Plonk 證明負載
+    let mut forged_plonk = [0x22u8; 260];
+    forged_plonk[0..4].copy_from_slice(&trusted_vk[0..4]);
+
+    let plonk_header = ProofBundleHeader {
+        version: PROOF_BUNDLE_VERSION,
+        backend: ProofBackendKind::Sp1Plonk,
+        flags: 0,
+        vkey_hash: trusted_vk,
+        rgrn_fnv1a: target_rgrn_hash,
+        max_granted_caps: signed_caps.bits(),
+        proof_len: forged_plonk.len() as u32,
+        public_values_len: PUBLIC_VALUES_SIZE as u32,
+    };
+    let mut plonk_bundle = alloc::vec::Vec::new();
+    plonk_bundle.extend_from_slice(&plonk_header.to_bytes());
+    plonk_bundle.extend_from_slice(&forged_plonk);
+    plonk_bundle.extend_from_slice(&pv_bytes);
+
+    let plonk_view = ProofBundleView::from_bytes(&plonk_bundle).expect("header must parse");
+    let plonk_res = verify_capsule_bundle(
+        &plonk_view,
+        target_rgrn_hash,
+        CapabilityMask::EXEC_GRAIN,
+        signed_caps,
+        &[trusted_vk],
+        &verifier,
+    );
+    assert_eq!(
+        plonk_res,
+        Err(ProofVerifyError::CryptographicVerificationFailed)
+    );
 }
