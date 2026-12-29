@@ -78,6 +78,10 @@ pub enum CapsuleError {
     ChildExceedsParentGrant,
     /// Manifest `max_operations` is zero or exceeds `EngineSpec::V1_DEFAULT`.
     OperationsLimitExceeded,
+    /// Post-quantum ML-DSA-65 public key or signature byte length is malformed.
+    InvalidPqcKeyOrSignatureFormat,
+    /// Post-quantum ML-DSA-65 signature verification failed.
+    PqcSignatureVerificationFailed,
 }
 
 /// Three-state cross-ring syscall capability verdict (inspired by NØNOS contract dispatch).
@@ -114,6 +118,95 @@ pub struct CapsuleManifest {
     pub rgrn_fnv1a: u64,
     /// 64-bit FNV-1a digest covering the first 56 bytes of this manifest.
     pub manifest_fnv1a: u64,
+}
+
+/// FIPS 204 ML-DSA-65 encoded public key length in bytes (`1952`).
+pub const MLDSA65_PUBLIC_KEY_LEN: usize = 1952;
+/// FIPS 204 ML-DSA-65 encoded detached signature length in bytes (`3309`).
+pub const MLDSA65_SIGNATURE_LEN: usize = 3309;
+
+impl<'a> CapsuleView<'a> {
+    /// Builds the canonical 32-byte commitment message signed by ML-DSA-65 for this capsule.
+    pub fn pqc_commitment_message(&self) -> [u8; 32] {
+        let mut msg = [0u8; 32];
+        msg[0..8].copy_from_slice(&CAPSULE_MANIFEST_MAGIC);
+        msg[8..16].copy_from_slice(&self.manifest.manifest_fnv1a.to_le_bytes());
+        msg[16..24].copy_from_slice(&self.manifest.rgrn_fnv1a.to_le_bytes());
+        msg[24..32].copy_from_slice(&self.trailer.signed_caps_ceiling.bits().to_le_bytes());
+        msg
+    }
+
+    /// Deterministically signs this capsule's canonical commitment using a 32-byte ML-DSA-65 seed.
+    #[cfg(feature = "pqc-mldsa")]
+    pub fn sign_commitment_mldsa65(
+        &self,
+        seed: &[u8; 32],
+    ) -> Result<([u8; MLDSA65_PUBLIC_KEY_LEN], [u8; MLDSA65_SIGNATURE_LEN]), CapsuleError> {
+        let msg = self.pqc_commitment_message();
+        sign_mldsa65_seed(seed, &msg)
+    }
+
+    /// Verifies a detached FIPS 204 ML-DSA-65 signature over this capsule's canonical commitment.
+    #[cfg(feature = "pqc-mldsa")]
+    pub fn verify_commitment_mldsa65(
+        &self,
+        public_key_bytes: &[u8],
+        signature_bytes: &[u8],
+    ) -> Result<(), CapsuleError> {
+        let msg = self.pqc_commitment_message();
+        verify_mldsa65_bytes(public_key_bytes, &msg, signature_bytes)
+    }
+}
+
+/// Deterministically derives an ML-DSA-65 keypair from `seed` and signs `message` (`#![no_std]`).
+#[cfg(feature = "pqc-mldsa")]
+pub fn sign_mldsa65_seed(
+    seed: &[u8; 32],
+    message: &[u8],
+) -> Result<([u8; MLDSA65_PUBLIC_KEY_LEN], [u8; MLDSA65_SIGNATURE_LEN]), CapsuleError> {
+    use ml_dsa::signature::Keypair;
+    use ml_dsa::signature::Signer;
+    use ml_dsa::{MlDsa65, SigningKey};
+
+    let sk = SigningKey::<MlDsa65>::from_seed(&(*seed).into());
+    let vk_encoded = sk.verifying_key().encode();
+    let sig = sk.sign(message);
+    let sig_encoded = sig.encode();
+
+    let vk_slice: &[u8] = vk_encoded.as_ref();
+    let sig_slice: &[u8] = sig_encoded.as_ref();
+
+    let mut pk_out = [0u8; MLDSA65_PUBLIC_KEY_LEN];
+    let mut sig_out = [0u8; MLDSA65_SIGNATURE_LEN];
+    if vk_slice.len() != MLDSA65_PUBLIC_KEY_LEN || sig_slice.len() != MLDSA65_SIGNATURE_LEN {
+        return Err(CapsuleError::InvalidPqcKeyOrSignatureFormat);
+    }
+    pk_out.copy_from_slice(vk_slice);
+    sig_out.copy_from_slice(sig_slice);
+    Ok((pk_out, sig_out))
+}
+
+/// Verifies a FIPS 204 ML-DSA-65 signature over `message` in pure `#![no_std]` mode.
+#[cfg(feature = "pqc-mldsa")]
+pub fn verify_mldsa65_bytes(
+    public_key_bytes: &[u8],
+    message: &[u8],
+    signature_bytes: &[u8],
+) -> Result<(), CapsuleError> {
+    use ml_dsa::signature::Verifier;
+    use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
+
+    let enc_vk = EncodedVerifyingKey::<MlDsa65>::try_from(public_key_bytes)
+        .map_err(|_| CapsuleError::InvalidPqcKeyOrSignatureFormat)?;
+    let enc_sig = EncodedSignature::<MlDsa65>::try_from(signature_bytes)
+        .map_err(|_| CapsuleError::InvalidPqcKeyOrSignatureFormat)?;
+
+    let vk = VerifyingKey::<MlDsa65>::decode(&enc_vk);
+    let sig = Signature::<MlDsa65>::decode(&enc_sig)
+        .ok_or(CapsuleError::InvalidPqcKeyOrSignatureFormat)?;
+
+    vk.verify(message, &sig)
+        .map_err(|_| CapsuleError::PqcSignatureVerificationFailed)
 }
 
 impl CapsuleManifest {
@@ -667,6 +760,30 @@ mod tests {
         assert_eq!(
             CapsuleView::from_bytes(&capsule_buf).unwrap_err(),
             CapsuleError::ManifestIntegrityMismatch
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "pqc-mldsa")]
+    fn mldsa65_signs_and_rejects_tampered_capsule_commitment() {
+        let fake_rgrn = [0x52, 0x47, 0x52, 0x4e, 0x07, 0x00, 0x00, 0x00];
+        let req_caps = CapabilityMask::EXEC_GRAIN | CapabilityMask::READ_TICK;
+        let opt_caps = CapabilityMask::EMIT_MSG;
+        let capsule_buf =
+            pack_test_acaps(&fake_rgrn, req_caps, opt_caps, req_caps | opt_caps, 1, 0);
+
+        let view = CapsuleView::from_bytes(&capsule_buf).unwrap();
+        let pqc_seed = [0x99u8; 32];
+        let (pk, mut sig) = view.sign_commitment_mldsa65(&pqc_seed).unwrap();
+
+        // 1. 合法 ML-DSA-65 後量子簽章通過驗證
+        assert_eq!(view.verify_commitment_mldsa65(&pk, &sig), Ok(()));
+
+        // 2. 竄改簽章 1 位元組 -> 必須被 FIPS 204 驗章拒絕
+        sig[10] ^= 0x40;
+        assert_eq!(
+            view.verify_commitment_mldsa65(&pk, &sig),
+            Err(CapsuleError::PqcSignatureVerificationFailed)
         );
     }
 }

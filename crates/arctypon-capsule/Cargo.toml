@@ -1,14 +1,20 @@
 [package]
 name = "arctypon-capsule"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Pure .rgrn sealed capsule manifest, trailer attestation, and monotonic capability gate for Arctypon."
+
+[features]
+default = []
+# 啟用 NIST FIPS 204 ML-DSA-65 純 Rust no_std 後量子數位簽章與驗章
+pqc-mldsa = ["dep:ml-dsa"]
 
 [dependencies]
 arctypon-abi = { path = "../arctypon-abi", default-features = false }
 arctypon-bindgen = { path = "../arctypon-bindgen", default-features = false }
 arctypon-proof = { path = "../arctypon-proof", default-features = false }
+ml-dsa = { version = "0.1.0-rc.0", default-features = false, optional = true }
 
 [lints]
 workspace = true
