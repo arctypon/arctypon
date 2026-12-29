@@ -259,6 +259,20 @@ impl SurfaceRegistry {
         Err(UiGateError::AccessDenied)
     }
 
+    /// `arctyplance` 熔斷聯動：立即停用並清空指定膠囊名下的所有已註冊表面與分享白名單。
+    pub fn revoke_capsule_surfaces(&mut self, target_capsule: u32) -> usize {
+        let mut revoked_count = 0usize;
+        let mut i = 0usize;
+        while i < MAX_SURFACES {
+            if self.slots[i].active && self.slots[i].owner_capsule == target_capsule {
+                self.slots[i] = SurfaceSlot::empty();
+                revoked_count += 1;
+            }
+            i += 1;
+        }
+        revoked_count
+    }
+
     fn find_slot(&self, id: SurfaceId) -> Option<&SurfaceSlot> {
         let mut i = 0;
         while i < MAX_SURFACES {
@@ -403,6 +417,25 @@ impl InputRouter {
         self.focused_capsule = Some(child_capsule);
         Ok(())
     }
+    /// 推進確定性時鐘節拍，自動回收已逾期的 spawn 焦點領取視窗。
+    pub fn expire_focus_window(&mut self, now: SimTick) -> bool {
+        if self.pending_spawn_child.is_some() && now.as_u64() > self.spawn_deadline_tick.as_u64() {
+            self.pending_spawn_child = None;
+            return true;
+        }
+        false
+    }
+
+    /// `arctyplance` 熔斷聯動：立即收回被隔離膠囊持有的輸入焦點與待領取視窗。
+    pub fn revoke_capsule_focus(&mut self, target_capsule: u32) {
+        if self.focused_capsule == Some(target_capsule) {
+            self.focused_capsule = None;
+        }
+        if self.pending_spawn_child == Some(target_capsule) {
+            self.pending_spawn_child = None;
+        }
+    }
+
     /// 排空並路由單筆底層輸入事件（僅限持有 INPUT_RAW_DRAIN 的唯一路由器呼叫）。
     pub fn route_input(
         &self,
@@ -542,6 +575,7 @@ mod tests {
         assert_eq!(reg.share_surface(42, mod_caps, mod_surf, 99), Ok(()));
         assert_eq!(reg.map_surface(99, mod_caps, mod_surf), Ok(10));
     }
+
     #[test]
     fn input_router_enforces_reserved_chords_and_spawn_focus_window() {
         let mut router = InputRouter::new();
@@ -592,6 +626,45 @@ mod tests {
                 UiSurfaceCap::CLIPBOARD_READ
             ),
             Err(UiGateError::AccessDenied)
+        );
+    }
+
+    #[test]
+    fn revoke_capsule_surfaces_and_focus_on_lance_trip() {
+        let mut reg = SurfaceRegistry::new();
+        let mut router = InputRouter::new();
+        let mod_caps = UiSurfaceCap::UI_SURFACE_CREATE | UiSurfaceCap::UI_SURFACE_MAP;
+        let shell_caps = UiSurfaceCap::INPUT_FOCUS_GRANT | UiSurfaceCap::INPUT_RAW_DRAIN;
+
+        let Ok(s1) = reg.create_surface(55, mod_caps, 10) else {
+            return;
+        };
+        let Ok(s2) = reg.create_surface(55, mod_caps, 20) else {
+            return;
+        };
+        assert_eq!(router.grant_focus(shell_caps, 55), Ok(()));
+
+        // 模擬 arctyplance 熔斷膠囊 55 -> 表面與焦點同步收回
+        assert_eq!(reg.revoke_capsule_surfaces(55), 2);
+        router.revoke_capsule_focus(55);
+
+        assert_eq!(
+            reg.map_surface(55, mod_caps, s1),
+            Err(UiGateError::AccessDenied)
+        );
+        assert_eq!(
+            reg.map_surface(55, mod_caps, s2),
+            Err(UiGateError::AccessDenied)
+        );
+        assert_eq!(
+            router.route_input(
+                shell_caps,
+                RawInputEvent::StandardKey {
+                    key_code: 10,
+                    pressed: true
+                }
+            ),
+            Ok(RoutedTarget::DroppedUnfocused)
         );
     }
 }

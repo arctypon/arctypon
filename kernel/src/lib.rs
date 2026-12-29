@@ -21,6 +21,7 @@ mod abi_task;
 mod diag_shell;
 pub mod hud_task;
 pub mod hw_broker;
+pub mod pulse_lance;
 mod sim_task;
 pub mod user_sandbox;
 mod vm_task;
