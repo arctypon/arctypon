@@ -372,4 +372,76 @@ mod ktests {
         );
         assert!(second_grant.is_ok());
     }
+
+    /// 測試 3：驗證 CDBUS `sansio` 控制器透過 `HardwareBroker` 受控 MMIO 視窗收發幀與防 DMA 越權
+    #[ktest]
+    fn ktest_cdbus_driver_capsule_with_mmio_broker_in_qemu() {
+        use arctypon_cdbus::{
+            CDBUS_MAX_WIRE_LEN, CdbusController, INT_FLAG_RX_PAGE_READY, INT_FLAG_TX_PAGE_FREE,
+        };
+        use arctypon_types::SimTick;
+
+        let broker = HardwareBroker::new(IommuPosture::Absent, BrokerSecurityMode::ReleaseStrict);
+        const CDBUS_MMIO_PADDR: usize = 0x8100_2000;
+        const CDBUS_USER_VADDR: usize = 0x0070_0000;
+
+        // 1. 驅動膠囊僅持有最小權限（DRIVER_CLAIM | MMIO_MAP），嚴格禁止 DMA_MAP
+        let driver_caps = CapabilityMask::DRIVER_CLAIM | CapabilityMask::MMIO_MAP;
+        assert_eq!(
+            broker.authorize_dma_claim(driver_caps | CapabilityMask::DMA_MAP),
+            Err(BrokerError::IommuRequiredForDma)
+        );
+
+        let Ok(mut mmio_grant) =
+            broker.request_mmio_grant(driver_caps, 10, CDBUS_MMIO_PADDR, BROKER_PAGE_SIZE)
+        else {
+            panic!("CDBUS driver capsule MMIO grant must succeed");
+        };
+
+        let vm_space = Arc::new(VmSpace::new());
+        assert_eq!(
+            mmio_grant.map_into_user_space(&vm_space, CDBUS_USER_VADDR),
+            Ok(())
+        );
+
+        // 2. 執行零堆積 CDBUS sans-IO 雙節點收發閉環，並透過 Mediated MMIO 寫入狀態暫存器
+        let mut host_ctrl = CdbusController::new(0x01, 2);
+        let mut peer_ctrl = CdbusController::new(0x02, 2);
+        assert_ne!(host_ctrl.int_flag & INT_FLAG_TX_PAGE_FREE, 0);
+
+        assert_eq!(
+            host_ctrl.stage_and_commit_tx(0x02, b"TELEM_OK", SimTick::new(2)),
+            Ok(())
+        );
+        let mut wire = [0u8; CDBUS_MAX_WIRE_LEN];
+        let Ok(wire_slice) = host_ctrl.flush_tx_to_wire(&mut wire) else {
+            panic!("CDBUS TX flush must succeed");
+        };
+
+        assert_eq!(
+            peer_ctrl.deliver_wire_rx(wire_slice, SimTick::new(3)),
+            Ok(true)
+        );
+        assert_ne!(peer_ctrl.int_flag & INT_FLAG_RX_PAGE_READY, 0);
+
+        // 將控制器狀態字透過受檢 MMIO 視窗寫入硬體暫存器偏移 0x00
+        assert_eq!(
+            mmio_grant.mediated_write_u32(0, peer_ctrl.status_register_word()),
+            Ok(())
+        );
+
+        let mut rx_buf = [0u8; 32];
+        let Ok((src, payload)) = peer_ctrl.consume_and_release_rx(&mut rx_buf) else {
+            panic!("CDBUS RX consume must succeed");
+        };
+        assert_eq!(src, 0x01);
+        assert_eq!(payload, b"TELEM_OK");
+
+        // 3. 撤銷授權後，驅動膠囊立即失去 MMIO 寫入能力
+        assert_eq!(mmio_grant.revoke(&vm_space, CDBUS_USER_VADDR), Ok(()));
+        assert_eq!(
+            mmio_grant.mediated_write_u32(0, 0),
+            Err(BrokerError::GrantRevoked)
+        );
+    }
 }

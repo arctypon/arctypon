@@ -56,6 +56,7 @@ version = "0.0.0"
 dependencies = [
  "arctypon-abi",
  "arctypon-capsule",
+ "arctypon-cdbus",
  "arctypon-core",
  "arctypon-hud",
  "arctypon-proof",
@@ -97,6 +98,13 @@ dependencies = [
  "arctypon-bindgen",
  "arctypon-proof",
  "ml-dsa",
+]
+
+[[package]]
+name = "arctypon-cdbus"
+version = "0.1.0"
+dependencies = [
+ "arctypon-types",
 ]
 
 [[package]]

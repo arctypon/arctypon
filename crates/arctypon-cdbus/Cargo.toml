@@ -1,0 +1,12 @@
+[package]
+name = "arctypon-cdbus"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Zero-alloc, deterministic sans-IO CDBUS protocol state machine and shadow register controller for Arctypon."
+
+[dependencies]
+arctypon-types = { path = "../arctypon-types", default-features = false }
+
+[lints]
+workspace = true
