@@ -1,0 +1,14 @@
+[package]
+name = "arctypon-capsule"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Pure .rgrn sealed capsule manifest, trailer attestation, and monotonic capability gate for Arctypon."
+
+[dependencies]
+arctypon-abi = { path = "../arctypon-abi", default-features = false }
+arctypon-bindgen = { path = "../arctypon-bindgen", default-features = false }
+arctypon-proof = { path = "../arctypon-proof", default-features = false }
+
+[lints]
+workspace = true

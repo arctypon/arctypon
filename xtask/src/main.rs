@@ -34,6 +34,12 @@ use arctypon_types::datapack::{
 use arctypon_types::resource::{MAX_NAMESPACE_LEN, MAX_PATH_LEN};
 use arctypon_types::{ActorId, CellId, ResourceId, Seed, SimTick};
 
+use arctypon_capsule::{
+    AdmissionRequest, CAPSULE_FORMAT_VERSION, CAPSULE_MANIFEST_SIZE, CAPSULE_TRAILER_SIZE,
+    CapsuleManifest, CapsuleTrailer, CapsuleView, MANIFEST_FLAG_ALLOW_CHILD_DERIVE,
+    align_up_8 as capsule_align_up_8, build_bound_proof_header,
+};
+
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -63,6 +69,7 @@ fn main() -> ExitCode {
         "bindgen" => run_bindgen(&args[1..]),
         "capability-audit" => run_capability_audit(),
         "gate" => run_gate(&args[1..]),
+        "capsule" => run_capsule(&args[1..]),
         "--help" | "-h" => {
             print_usage();
             Ok(())
@@ -1209,12 +1216,26 @@ fn run_gate(args: &[String]) -> Result<(), String> {
     )?;
 
     println!("--- 📦 3. 執行離線 .rgrn / .proof / .hmod 封裝預檢 ---");
+    // 雙次構建雜湊比對（確保可復現構建）
     run_grain(&[
         "--input".to_string(),
         "assets/arctypon/policy/step.rhai".to_string(),
         "--output".to_string(),
-        "target/step_capsule.rgrn".to_string(),
+        "target/step_capsule_repro.rgrn".to_string(),
         "--verify".to_string(),
+    ])?;
+    run_capsule(&[
+        "--rgrn".to_string(),
+        "target/step_capsule_repro.rgrn".to_string(),
+        "--output".to_string(),
+        "target/step_capsule_repro.acaps".to_string(),
+    ])?;
+
+    run_capsule(&[
+        "--rgrn".to_string(),
+        "target/step_capsule_repro.rgrn".to_string(),
+        "--output".to_string(),
+        "target/step_capsule_repro.acaps".to_string(),
     ])?;
     run_prove(&[
         "--rgrn".to_string(),
@@ -1228,6 +1249,17 @@ fn run_gate(args: &[String]) -> Result<(), String> {
         "--output".to_string(),
         "target/arctyperaft.hmod".to_string(),
     ])?;
+    let acaps_a = fs::read("target/step_capsule.acaps")
+        .map_err(|e| format!("讀取首次構建 .acaps 失敗: {e}"))?;
+    let acaps_b = fs::read("target/step_capsule_repro.acaps")
+        .map_err(|e| format!("讀取二次構建 .acaps 失敗: {e}"))?;
+    if fnv1a_64(&acaps_a) != fnv1a_64(&acaps_b) || acaps_a != acaps_b {
+        return Err("雙次構建雜湊比對失敗：產出的 .acaps 映像非位元級可復現！".to_string());
+    }
+    println!(
+        "   • 雙次構建雜湊比對通過（fnv1a={:#018x}，100% 位元可復現）",
+        fnv1a_64(&acaps_a)
+    );
 
     if !skip_qemu {
         println!("--- ⚙️ 4. 執行 QEMU 裸機 Kernel 測試 (cargo osdk test) ---");
@@ -1278,6 +1310,137 @@ fn run_gate(args: &[String]) -> Result<(), String> {
     }
 
     println!("=== ✅ 純 Rust 門禁全數通過 ===");
+    Ok(())
+}
+
+fn run_capsule(args: &[String]) -> Result<(), String> {
+    let mut rgrn_file: Option<PathBuf> = None;
+    let mut output_file: Option<PathBuf> = None;
+    let mut caps_str: Option<String> = None;
+    let mut epoch: u32 = 1;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rgrn" | "-r" => {
+                i += 1;
+                let val = args.get(i).ok_or("--rgrn 缺少 .rgrn 檔案路徑")?;
+                rgrn_file = Some(PathBuf::from(val));
+            }
+            "--output" | "-o" => {
+                i += 1;
+                let val = args.get(i).ok_or("--output 缺少輸出 .acaps 路徑")?;
+                output_file = Some(PathBuf::from(val));
+            }
+            "--caps" => {
+                i += 1;
+                let val = args.get(i).ok_or("--caps 缺少權限參數")?;
+                caps_str = Some(val.clone());
+            }
+            "--epoch" => {
+                i += 1;
+                let val = args.get(i).ok_or("--epoch 缺少策略紀元整數")?;
+                epoch = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("無效的 --epoch 整數: {val}"))?;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            other => return Err(format!("未知參數: {other}")),
+        }
+        i += 1;
+    }
+
+    let rgrn_path = rgrn_file.ok_or("必須指定 --rgrn <輸入.rgrn>")?;
+    let out_path = output_file.ok_or("必須指定 --output <輸出.acaps>")?;
+    let required_caps = match caps_str {
+        Some(ref s) => parse_capability_flags(s)?,
+        None => {
+            CapabilityMask::EXEC_GRAIN
+                | CapabilityMask::READ_TICK
+                | CapabilityMask::EMIT_MSG
+                | CapabilityMask::READ_WORLD
+        }
+    };
+    let optional_caps = CapabilityMask::SAVE_SNAPSHOT | CapabilityMask::EMIT_LOG;
+    let signed_ceiling = required_caps | optional_caps;
+
+    let rgrn_bytes = fs::read(&rgrn_path).map_err(|e| format!("讀取 {:?} 失敗: {e}", rgrn_path))?;
+    let rgrn_len_u32 =
+        u32::try_from(rgrn_bytes.len()).map_err(|_| ".rgrn 大小超過 u32 上限".to_string())?;
+    let rgrn_hash = fnv1a_64(&rgrn_bytes);
+    let spec = EngineSpec::V1_DEFAULT;
+
+    let raw_manifest = CapsuleManifest {
+        version: CAPSULE_FORMAT_VERSION,
+        flags: MANIFEST_FLAG_ALLOW_CHILD_DERIVE,
+        policy_epoch: epoch,
+        required_caps,
+        optional_caps,
+        max_operations: spec.max_operations,
+        rgrn_len: rgrn_len_u32,
+        partition_mask: 0x0003,
+        rgrn_fnv1a: rgrn_hash,
+        manifest_fnv1a: 0,
+    };
+    let manifest_bytes = raw_manifest.to_bytes();
+    let manifest = CapsuleManifest::from_bytes(&manifest_bytes)
+        .map_err(|e| format!("建構 CapsuleManifest 失敗: {e:?}"))?;
+
+    let dev_vkey = [0x42u8; 32];
+    let proof_header = build_bound_proof_header(dev_vkey, rgrn_hash, signed_ceiling);
+    let seal = CapsuleTrailer::compute_deterministic_seal(
+        manifest.manifest_fnv1a,
+        rgrn_hash,
+        signed_ceiling,
+        &dev_vkey,
+    );
+    let trailer = CapsuleTrailer {
+        manifest_fnv1a: manifest.manifest_fnv1a,
+        rgrn_fnv1a: rgrn_hash,
+        signed_caps_ceiling: signed_ceiling,
+        proof_header,
+        trailer_seal: seal,
+    };
+
+    let aligned_rgrn_len = capsule_align_up_8(rgrn_bytes.len());
+    let total_size = CAPSULE_MANIFEST_SIZE + aligned_rgrn_len + CAPSULE_TRAILER_SIZE;
+    let mut acaps_buf = vec![0u8; total_size];
+    acaps_buf[0..CAPSULE_MANIFEST_SIZE].copy_from_slice(&manifest_bytes);
+    acaps_buf[CAPSULE_MANIFEST_SIZE..CAPSULE_MANIFEST_SIZE + rgrn_bytes.len()]
+        .copy_from_slice(&rgrn_bytes);
+    let trailer_start = CAPSULE_MANIFEST_SIZE + aligned_rgrn_len;
+    acaps_buf[trailer_start..total_size].copy_from_slice(&trailer.to_bytes());
+
+    // 自我解析與模擬准入預檢
+    let view =
+        CapsuleView::from_bytes(&acaps_buf).map_err(|e| format!("自我解析 .acaps 失敗: {e:?}"))?;
+    let _granted = view
+        .admit(AdmissionRequest {
+            requested_caps: required_caps,
+            boot_ceiling: signed_ceiling,
+            min_policy_epoch: epoch,
+        })
+        .map_err(|e| format!("自我准入預檢失敗: {e:?}"))?;
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("無法建立輸出目錄: {e}"))?;
+    }
+    fs::write(&out_path, &acaps_buf).map_err(|e| format!("寫入 .acaps 檔案失敗: {e}"))?;
+
+    println!(
+        "✅ 成功封裝密封膠囊 {:?} -> {:?}（{} bytes, epoch={}, rgrn_fnv1a={:#018x}, envelope={:#x}）",
+        rgrn_path,
+        out_path,
+        acaps_buf.len(),
+        epoch,
+        rgrn_hash,
+        signed_ceiling.bits()
+    );
     Ok(())
 }
 

@@ -7,6 +7,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use arctypon_abi::AbiIntent;
 use arctypon_abi::CapabilityMask;
+use arctypon_capsule::{
+    AdmissionRequest, CapsuleError, CapsuleView, GrantedCapsule, SyscallVerdict,
+};
 use arctypon_proof::{
     ProofBundleView, ProofVerifyError, VerifiedCapsuleGrant, ZkProofVerifier, verify_capsule_bundle,
 };
@@ -157,11 +160,15 @@ impl UserSandbox {
     }
 }
 
-/// 雙環膠囊失敗原因（涵蓋 Ring 3 預檢門禁與 Ring 0 執行熔斷）。
+/// 雙環膠囊失敗原因（涵蓋 Ring 3 預檢門禁、.acaps 准入與 Ring 0 執行熔斷）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapsuleLifecycleError {
     /// Ring 3 策略預檢或密碼學證明驗證失敗
     GateRejected(ProofVerifyError),
+    /// 純 `.rgrn` 密封膠囊格式、Manifest 包絡或紀元准入失敗
+    CapsuleAdmissionFailed(CapsuleError),
+    /// 跨環系統呼叫能力檢查拒絕或觸發 SIGSYS 熔斷
+    SyscallPolicyViolation(SyscallVerdict),
     /// Ring 0 Grain VM 執行越權或燃料熔斷
     ExecutionTrapped(RuntimeError),
 }
@@ -170,11 +177,12 @@ pub enum CapsuleLifecycleError {
 pub struct DualRingCapsule<'a> {
     rgrn_bytes: &'a [u8],
     grant: VerifiedCapsuleGrant,
+    admitted: Option<GrantedCapsule>,
     vm: ArctyponVm,
 }
 
 impl<'a> DualRingCapsule<'a> {
-    /// Phase 1 & 2：透過 Ring 3 策略門禁驗證證明封包與 `.rgrn` 雜湊，核發單調降權憑證。
+    /// Phase 1 & 2（舊版分離式）：驗證證明封包與 `.rgrn` 雜湊，核發單調降權憑證。
     pub fn seal_and_admit<V: ZkProofVerifier>(
         bundle_bytes: &[u8],
         rgrn_bytes: &'a [u8],
@@ -200,8 +208,78 @@ impl<'a> DualRingCapsule<'a> {
         Ok(Self {
             rgrn_bytes,
             grant,
+            admitted: None,
             vm: ArctyponVm::new(VmConfig::default()),
         })
+    }
+
+    /// Phase 1 & 2（新版純 `.acaps` 密封格式）：執行完整 Manifest 包絡、紀元與密碼學綁定驗證。
+    pub fn seal_from_acaps<V: ZkProofVerifier>(
+        acaps_bytes: &'a [u8],
+        requested_caps: CapabilityMask,
+        boot_ceiling: CapabilityMask,
+        min_policy_epoch: u32,
+        trusted_vkeys: &[[u8; 32]],
+        verifier: &V,
+    ) -> Result<Self, CapsuleLifecycleError> {
+        let capsule_view = CapsuleView::from_bytes(acaps_bytes)
+            .map_err(CapsuleLifecycleError::CapsuleAdmissionFailed)?;
+
+        let admitted = capsule_view
+            .admit(AdmissionRequest {
+                requested_caps,
+                boot_ceiling,
+                min_policy_epoch,
+            })
+            .map_err(CapsuleLifecycleError::CapsuleAdmissionFailed)?;
+
+        let header_bytes = capsule_view.trailer().proof_header.to_bytes();
+        let proof_view = ProofBundleView::from_bytes(&header_bytes)
+            .map_err(CapsuleLifecycleError::GateRejected)?;
+
+        let grant = verify_capsule_bundle(
+            &proof_view,
+            capsule_view.manifest().rgrn_fnv1a,
+            admitted.granted_caps,
+            boot_ceiling,
+            trusted_vkeys,
+            verifier,
+        )
+        .map_err(CapsuleLifecycleError::GateRejected)?;
+
+        Ok(Self {
+            rgrn_bytes: capsule_view.rgrn_bytes(),
+            grant,
+            admitted: Some(admitted),
+            vm: ArctyponVm::new(VmConfig::default()),
+        })
+    }
+
+    /// 跨環系統呼叫即時能力檢查（依循 NØNOS 三態判決：Allow / DenyEperm / TerminateSigsys）。
+    pub fn authorize_cross_ring_call(
+        &self,
+        required: CapabilityMask,
+    ) -> Result<(), CapsuleLifecycleError> {
+        match self.admitted {
+            Some(admitted_token) => match admitted_token.check_syscall(required) {
+                SyscallVerdict::Allow => Ok(()),
+                SyscallVerdict::DenyEperm => Err(CapsuleLifecycleError::SyscallPolicyViolation(
+                    SyscallVerdict::DenyEperm,
+                )),
+                SyscallVerdict::TerminateSigsys => Err(
+                    CapsuleLifecycleError::SyscallPolicyViolation(SyscallVerdict::TerminateSigsys),
+                ),
+            },
+            None => {
+                if self.grant.effective_caps.contains(required) {
+                    Ok(())
+                } else {
+                    Err(CapsuleLifecycleError::SyscallPolicyViolation(
+                        SyscallVerdict::DenyEperm,
+                    ))
+                }
+            }
+        }
     }
 
     /// 取得經過單調交集後的最終安全能力遮罩。
@@ -342,6 +420,102 @@ mod ktests {
             rejected,
             Err(CapsuleLifecycleError::GateRejected(
                 ProofVerifyError::RgrnHashMismatch
+            ))
+        ));
+    }
+
+    /// 測試 4：驗證純 `.rgrn` 密封膠囊（`.acaps`）在 QEMU 裸機下的完整准入、三態判決與防竄改熔斷
+    #[ktest]
+    fn ktest_sealed_acaps_capsule_in_qemu() {
+        use arctypon_proof::StrictDefaultVerifier;
+
+        // 載入離線由 `xtask capsule` 封裝並通過自我驗證的純 .acaps 密封映像
+        const STEP_ACAPS: &[u8] = include_bytes!("../../target/step_capsule.acaps");
+        let trusted_vk = [0x42u8; 32];
+
+        let required_caps = CapabilityMask::EXEC_GRAIN
+            | CapabilityMask::READ_TICK
+            | CapabilityMask::EMIT_MSG
+            | CapabilityMask::READ_WORLD;
+        // `xtask capsule` 預設將 SAVE_SNAPSHOT 與 EMIT_LOG 放入 optional_caps
+        let boot_ceiling = required_caps | CapabilityMask::SAVE_SNAPSHOT | CapabilityMask::EMIT_LOG;
+
+        // 1. 合法請求（僅申請 required_caps，未申請 optional_caps 中的 SAVE_SNAPSHOT）
+        let Ok(capsule) = DualRingCapsule::seal_from_acaps(
+            STEP_ACAPS,
+            required_caps,
+            boot_ceiling,
+            1,
+            &[trusted_vk],
+            &StrictDefaultVerifier,
+        ) else {
+            panic!("valid sealed .acaps capsule must be admitted in qemu");
+        };
+        assert_eq!(capsule.effective_caps(), required_caps);
+
+        // 2. 在 Ring 0 確定性執行內嵌的純 .rgrn 位元組碼，驗證產生確定性 AbiIntent 序列
+        let Ok(intents_a) = capsule.step_deterministic(ActorId(1), SimTick::new(20)) else {
+            panic!("sealed .acaps deterministic step A must succeed");
+        };
+        let Ok(intents_b) = capsule.step_deterministic(ActorId(1), SimTick::new(20)) else {
+            panic!("sealed .acaps deterministic step B must succeed");
+        };
+        assert_eq!(intents_a, intents_b);
+
+        // 3. 驗證 NØNOS 三態跨環系統呼叫能力判決：
+        //    (a) 已授權能力 -> Allow
+        assert_eq!(
+            capsule.authorize_cross_ring_call(CapabilityMask::EXEC_GRAIN),
+            Ok(())
+        );
+        //    (b) 宣告於 optional_caps 但本次未申請授予 -> DenyEperm (-EPERM)
+        assert_eq!(
+            capsule.authorize_cross_ring_call(CapabilityMask::SAVE_SNAPSHOT),
+            Err(CapsuleLifecycleError::SyscallPolicyViolation(
+                SyscallVerdict::DenyEperm
+            ))
+        );
+        //    (c) 從未在 Manifest 宣告的高危硬體能力 -> TerminateSigsys (觸發 arctyplance 熔斷)
+        assert_eq!(
+            capsule.authorize_cross_ring_call(CapabilityMask::DMA_MAP),
+            Err(CapsuleLifecycleError::SyscallPolicyViolation(
+                SyscallVerdict::TerminateSigsys
+            ))
+        );
+
+        // 4. 策略紀元回滾攻擊測試（要求 min_policy_epoch = 99 > 封包內的 epoch = 1）
+        let rollback_err = DualRingCapsule::seal_from_acaps(
+            STEP_ACAPS,
+            required_caps,
+            boot_ceiling,
+            99,
+            &[trusted_vk],
+            &StrictDefaultVerifier,
+        );
+        assert!(matches!(
+            rollback_err,
+            Err(CapsuleLifecycleError::CapsuleAdmissionFailed(
+                CapsuleError::PolicyEpochRollback
+            ))
+        ));
+
+        // 5. 竄改 .acaps 內嵌 .rgrn 負載區段（offset 64）任何 1 位元組 -> 必須在解析階段直接拒絕
+        let mut tampered_acaps = STEP_ACAPS.to_vec();
+        if let Some(payload_byte) = tampered_acaps.get_mut(64) {
+            *payload_byte ^= 0x5A;
+        }
+        let tamper_err = DualRingCapsule::seal_from_acaps(
+            &tampered_acaps,
+            required_caps,
+            boot_ceiling,
+            1,
+            &[trusted_vk],
+            &StrictDefaultVerifier,
+        );
+        assert!(matches!(
+            tamper_err,
+            Err(CapsuleLifecycleError::CapsuleAdmissionFailed(
+                CapsuleError::ManifestIntegrityMismatch
             ))
         ));
     }

@@ -11,6 +11,7 @@ members = [
       "crates/arctypon-proof",
       "crates/arctypon-ui-gate",
       "crates/arctypon-bindgen",
+      "crates/arctypon-capsule",
        "kernel",
        "xtask",
        ]

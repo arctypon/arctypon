@@ -16,6 +16,8 @@ arctypon-sim = { path = "../crates/arctypon-sim" }
 arctypon-types = { path = "../crates/arctypon-types" }
 arctypon-proof = { path = "../crates/arctypon-proof" }
 arctypon-bindgen = { path = "../crates/arctypon-bindgen" }
+arctypon-capsule = { path = "../crates/arctypon-capsule" }
+
 
 [lints]
 workspace = true

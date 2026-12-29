@@ -44,6 +44,7 @@ name = "arctypon"
 version = "0.0.0"
 dependencies = [
  "arctypon-abi",
+ "arctypon-capsule",
  "arctypon-core",
  "arctypon-hud",
  "arctypon-proof",
@@ -75,6 +76,15 @@ name = "arctypon-bindgen"
 version = "0.0.0"
 dependencies = [
  "arctypon-abi",
+]
+
+[[package]]
+name = "arctypon-capsule"
+version = "0.0.0"
+dependencies = [
+ "arctypon-abi",
+ "arctypon-bindgen",
+ "arctypon-proof",
 ]
 
 [[package]]
@@ -1306,6 +1316,7 @@ version = "0.0.0"
 dependencies = [
  "arctypon-abi",
  "arctypon-bindgen",
+ "arctypon-capsule",
  "arctypon-core",
  "arctypon-proof",
  "arctypon-runtime",
