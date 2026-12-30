@@ -16,9 +16,11 @@
     clippy::unreachable
 )]
 
+mod rhai_bridge;
 use arctypon_abi::{
     Cap, CapabilityMask, HostCommand, KernelCapability, PermReadDatapack, encode_host_command,
 };
+use arctypon_app::{RhaiAppCapsule, RhaiAppManifest};
 use arctypon_bindgen::{EngineSpec, HmodGrainHeader, verify_hmod_spawn_gate};
 use arctypon_core::FormulaProgram;
 use arctypon_proof::{
@@ -73,7 +75,9 @@ fn main() -> ExitCode {
         "capsule" => run_capsule(&args[1..]),
         "release" => run_release(&args[1..]),
         "script" => run_script(&args[1..]),
-
+        "probe-grain" => rhai_bridge::run_probe_grain(),
+        "evolve-sim" => rhai_bridge::run_evolve_sim(),
+        "app" => run_app(&args[1..]),
         "--help" | "-h" => {
             print_usage();
             Ok(())
@@ -1225,6 +1229,9 @@ fn run_gate(args: &[String]) -> Result<(), String> {
         workspace_root,
     )?;
 
+    rhai_bridge::run_probe_grain()?;
+    rhai_bridge::run_evolve_sim()?;
+
     println!("--- 📦 3. 執行離線 .rgrn / .proof / .hmod 封裝預檢 ---");
     // 雙次構建雜湊比對（確保可復現構建）
     run_grain(&[
@@ -1456,6 +1463,189 @@ fn run_capsule(args: &[String]) -> Result<(), String> {
         epoch,
         rgrn_hash,
         signed_ceiling.bits()
+    );
+    Ok(())
+}
+
+fn run_app(args: &[String]) -> Result<(), String> {
+    let mut source_file: Option<PathBuf> = None;
+    let mut output_file: Option<PathBuf> = None;
+    let mut app_name: Option<String> = None;
+    let mut caps_str: Option<String> = None;
+    let mut epoch: u32 = 1;
+    let mut actor_raw: u64 = 1;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--source" | "-s" => {
+                i += 1;
+                let val = args.get(i).ok_or("--source 缺少 .rhai 源碼路徑")?;
+                source_file = Some(PathBuf::from(val));
+            }
+            "--output" | "-o" => {
+                i += 1;
+                let val = args.get(i).ok_or("--output 缺少輸出 .acaps 路徑")?;
+                output_file = Some(PathBuf::from(val));
+            }
+            "--name" => {
+                i += 1;
+                let val = args.get(i).ok_or("--name 缺少應用名稱")?;
+                app_name = Some(val.clone());
+            }
+            "--caps" => {
+                i += 1;
+                let val = args.get(i).ok_or("--caps 缺少權限參數")?;
+                caps_str = Some(val.clone());
+            }
+            "--epoch" => {
+                i += 1;
+                let val = args.get(i).ok_or("--epoch 缺少策略紀元整數")?;
+                epoch = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("無效的 --epoch 整數: {val}"))?;
+            }
+            "--actor" => {
+                i += 1;
+                let val = args.get(i).ok_or("--actor 缺少主體 ID 整數")?;
+                actor_raw = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("無效的 --actor 整數: {val}"))?;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            other => return Err(format!("未知參數: {other}")),
+        }
+        i += 1;
+    }
+
+    let src_path = source_file.ok_or("必須指定 --source <輸入.rhai>")?;
+    let out_path = output_file.ok_or("必須指定 --output <輸出.acaps>")?;
+    let name = app_name.unwrap_or_else(|| {
+        src_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rhai_app")
+            .to_string()
+    });
+
+    let required_caps = match caps_str {
+        Some(ref s) => parse_capability_flags(s)?,
+        None => {
+            CapabilityMask::EXEC_GRAIN
+                | CapabilityMask::READ_TICK
+                | CapabilityMask::EMIT_MSG
+                | CapabilityMask::READ_WORLD
+        }
+    };
+    let signed_ceiling = required_caps;
+
+    let rhai_src = fs::read_to_string(&src_path)
+        .map_err(|e| format!("讀取 Rhai 源碼 {:?} 失敗: {e}", src_path))?;
+
+    let app_id_raw = format!("arctypon:{name}");
+    let app_id = ResourceId::parse(&app_id_raw)
+        .map_err(|e| format!("無效的應用識別碼 '{app_id_raw}': {e}"))?;
+
+    let vm = ArctyponVm::new(VmConfig::default());
+    let manifest = RhaiAppManifest {
+        app_id,
+        actor_id: ActorId(actor_raw),
+        name: name.clone(),
+        policy_epoch: epoch,
+        declared_caps: required_caps,
+    };
+
+    // 1. 離線編譯為零殘留 .rgrn（強制 residual_count == 0）並驗證單調權限包絡
+    let compiled_capsule = RhaiAppCapsule::compile_from_source(
+        &vm,
+        manifest.clone(),
+        &rhai_src,
+        signed_ceiling,
+        epoch,
+    )
+    .map_err(|e| format!("編譯與零殘留預檢失敗: {e:?}"))?;
+
+    let rgrn_bytes = compiled_capsule.grain_bytecode().to_vec();
+    let rgrn_len_u32 =
+        u32::try_from(rgrn_bytes.len()).map_err(|_| ".rgrn 大小超過 u32 上限".to_string())?;
+    let rgrn_hash = fnv1a_64(&rgrn_bytes);
+    let spec = EngineSpec::V1_DEFAULT;
+
+    // 2. 建構 CapsuleManifest + ProofBundleHeader + CapsuleTrailer 並密封為 .acaps
+    let raw_manifest = CapsuleManifest {
+        version: CAPSULE_FORMAT_VERSION,
+        flags: MANIFEST_FLAG_ALLOW_CHILD_DERIVE,
+        policy_epoch: epoch,
+        required_caps,
+        optional_caps: CapabilityMask::empty(),
+        max_operations: spec.max_operations,
+        rgrn_len: rgrn_len_u32,
+        partition_mask: 0x0003,
+        rgrn_fnv1a: rgrn_hash,
+        manifest_fnv1a: 0,
+    };
+    let manifest_bytes = raw_manifest.to_bytes();
+    let cap_manifest = CapsuleManifest::from_bytes(&manifest_bytes)
+        .map_err(|e| format!("建構 CapsuleManifest 失敗: {e:?}"))?;
+
+    let dev_vkey = [0x42u8; 32];
+    let proof_header = build_bound_proof_header(dev_vkey, rgrn_hash, signed_ceiling);
+    let seal = CapsuleTrailer::compute_deterministic_seal(
+        cap_manifest.manifest_fnv1a,
+        rgrn_hash,
+        signed_ceiling,
+        &dev_vkey,
+    );
+    let trailer = CapsuleTrailer {
+        manifest_fnv1a: cap_manifest.manifest_fnv1a,
+        rgrn_fnv1a: rgrn_hash,
+        signed_caps_ceiling: signed_ceiling,
+        proof_header,
+        trailer_seal: seal,
+    };
+
+    let aligned_rgrn_len = capsule_align_up_8(rgrn_bytes.len());
+    let total_size = CAPSULE_MANIFEST_SIZE + aligned_rgrn_len + CAPSULE_TRAILER_SIZE;
+    let mut acaps_buf = vec![0u8; total_size];
+    acaps_buf[0..CAPSULE_MANIFEST_SIZE].copy_from_slice(&manifest_bytes);
+    acaps_buf[CAPSULE_MANIFEST_SIZE..CAPSULE_MANIFEST_SIZE + rgrn_bytes.len()]
+        .copy_from_slice(&rgrn_bytes);
+    let trailer_start = CAPSULE_MANIFEST_SIZE + aligned_rgrn_len;
+    acaps_buf[trailer_start..total_size].copy_from_slice(&trailer.to_bytes());
+
+    // 3. 自我載入驗證並執行 SimTick(1) 確定性探針
+    let mut verified_app = RhaiAppCapsule::from_sealed_capsule(
+        manifest,
+        &acaps_buf,
+        rgrn_bytes,
+        signed_ceiling,
+        epoch,
+    )
+    .map_err(|e| format!("密封膠囊准入預檢失敗: {e:?}"))?;
+
+    let intents = verified_app
+        .step(&vm, SimTick::new(1))
+        .map_err(|e| format!("SimTick(1) 確定性探針執行失敗: {e:?}"))?;
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("無法建立輸出目錄: {e}"))?;
+    }
+    fs::write(&out_path, &acaps_buf).map_err(|e| format!("寫入 .acaps 檔案失敗: {e}"))?;
+
+    println!(
+        "✅ rhai{{app}} 膠囊建置與驗證通過: '{}' ({:?} -> {:?}, {} bytes, epoch={}, rgrn_fnv1a={:#018x}, intents={})",
+        name,
+        src_path,
+        out_path,
+        acaps_buf.len(),
+        epoch,
+        rgrn_hash,
+        intents.len(),
     );
     Ok(())
 }

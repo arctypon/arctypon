@@ -13,6 +13,9 @@ members = [
       "crates/arctypon-bindgen",
       "crates/arctypon-cdbus",
       "crates/arctypon-capsule",
+      "crates/arctypon-app",
+      "crates/arctypon-rhai-xtask",
+      "app/arctyperaft",
        "kernel",
        "xtask",
        ]

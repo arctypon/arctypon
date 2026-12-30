@@ -1,0 +1,24 @@
+[package]
+name = "arctyperaft"
+description = "Arctypon V2 isolated desktop compositor, 2.5D/3D voxel projection view & console capsule (mirui + RhaiAppCapsule)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+compiler = ["arctypon-app/compiler"]
+
+[dependencies]
+arctypon-types = { path = "../../crates/arctypon-types" }
+arctypon-abi = { path = "../../crates/arctypon-abi" }
+arctypon-runtime = { path = "../../crates/arctypon-runtime" }
+arctypon-sim = { path = "../../crates/arctypon-sim" }
+arctypon-app = { path = "../../crates/arctypon-app" }
+arctypon-ui-gate = { path = "../../crates/arctypon-ui-gate" }
+mirui = { version = "0.65", default-features = false }
+
+[lints]
+workspace = true

@@ -19,6 +19,7 @@ use ostd::prelude::*;
 
 mod abi_task;
 mod diag_shell;
+pub mod evolve_service;
 pub mod hud_task;
 pub mod hw_broker;
 pub mod pulse_lance;

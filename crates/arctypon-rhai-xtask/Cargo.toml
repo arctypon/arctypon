@@ -1,0 +1,22 @@
+[package]
+name = "arctypon-rhai-xtask"
+description = "Portable no_std+alloc Rhai automation, plugin-module tester, Grain VM probe, and Ring 3 self-evolution orchestrator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+arctypon-abi = { path = "../arctypon-abi" }
+arctypon-runtime = { path = "../arctypon-runtime", features = ["compiler"] }
+arctypon-types = { path = "../arctypon-types" }
+rhai = { version = "1.28", default-features = false, features = [
+    "no_std",
+    "only_i64",
+    "no_float",
+    "no_time",
+] }
+
+[lints]
+workspace = true

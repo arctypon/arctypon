@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Arctypon 可信桌面、表面註冊表（SurfaceRegistry）與單一輸入路由（InputRouter）。
 //!
-//! 遵循 `SYS-ARCH-ARCTYPON-V1-FINAL` 桌面安全契約：
+//! 遵循 `SYS-ARCH-ARCTYPON-V2-FINAL` 與 NØNOS 第 10 章桌面安全契約：
 //! - 純 `#![no_std]`、零堆積（固定容量靜態槽位）、零浮點、零 `unsafe`。
 //! - 可信帶 `z >= 0x4000_0000` 僅限持有 `UI_TRUSTED_BAND_SUBMIT` 的系統殼層提交。
+//! - 單一擁有者最多 16 個表面層（`MAX_LAYERS_PER_OWNER`），單一表面最多分享給 4 名接收者。
 //! - 防 Handle 探測：不存在與無權查詢統一回傳 `UiGateError::AccessDenied`。
-//! - 嚴格遵守 `rule_card_exhaustive_destructuring`（禁用 `..` 與 `_` 萬配）。
+//! - 按鍵釋放精準歸還給原按下接收者，防止焦點切換導致卡鍵。
+//! - 嚴格遵守窮舉解構紅線（禁用 `..` 與 `_` 萬配）。
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -27,6 +29,8 @@ pub const TRUSTED_BAND_Z_MIN: u32 = 0x4000_0000;
 pub const SYSTEM_SHELL_CAPSULE: u32 = 1;
 /// 單一表面最多允許分享的接收者數量上限
 pub const MAX_SURFACE_RECEIVERS: usize = 4;
+/// 單一擁有者膠囊最多允許建立的合成層數量上限（NØNOS 10.2: MAX_LAYERS_PER_OWNER）
+pub const MAX_LAYERS_PER_OWNER: usize = 16;
 /// 系統最大並存表面數量（零堆積靜態槽位）
 pub const MAX_SURFACES: usize = 32;
 /// 子程序自動獲取焦點的 `arctypulse` 視窗期（假設 100Hz 心跳，500 ticks = 5 秒）
@@ -96,6 +100,8 @@ pub enum UiGateError {
     AccessDenied,
     /// 表面註冊表已達最大容量上限
     RegistryFull,
+    /// 單一擁有者已達最大層數上限（16 層）
+    OwnerLayerLimitReached,
     /// 該表面分享的接收者白名單已滿（上限 4 個）
     ReceiverLimitReached,
     /// 焦點轉移請求已超出 `arctypulse` 5 秒 spawn 允許視窗
@@ -131,7 +137,7 @@ impl SurfaceSlot {
     }
 }
 
-/// 零堆積表面註冊表（強制可信帶隔離、白名單分享與防 Handle 探測）
+/// 零堆積表面註冊表（強制可信帶隔離、每擁有者 16 層上限、白名單分享與防 Handle 探測）
 pub struct SurfaceRegistry {
     slots: [SurfaceSlot; MAX_SURFACES],
     next_id: u32,
@@ -144,6 +150,19 @@ impl SurfaceRegistry {
             slots: [SurfaceSlot::empty(); MAX_SURFACES],
             next_id: 100,
         }
+    }
+
+    /// 計算指定擁有者名下目前活躍的表面數量。
+    pub fn count_owner_layers(&self, owner_capsule: u32) -> usize {
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < MAX_SURFACES {
+            if self.slots[i].active && self.slots[i].owner_capsule == owner_capsule {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
     }
 
     /// 註冊新表面；若 `z_order >= 0x4000_0000` 則強制要求 `UI_TRUSTED_BAND_SUBMIT`。
@@ -160,6 +179,9 @@ impl SurfaceRegistry {
             && !caller_caps.contains(UiSurfaceCap::UI_TRUSTED_BAND_SUBMIT)
         {
             return Err(UiGateError::AccessDenied);
+        }
+        if self.count_owner_layers(caller_capsule) >= MAX_LAYERS_PER_OWNER {
+            return Err(UiGateError::OwnerLayerLimitReached);
         }
 
         let mut free_idx: Option<usize> = None;
@@ -336,13 +358,14 @@ pub enum RoutedTarget {
     DroppedUnfocused,
 }
 
-/// 單一輸入路由器與焦點管理器（受 `arctypulse` 確定性時鐘約束）
+/// 單一輸入路由器與焦點管理器（受 arctypulse 確定性時鐘約束）
 #[derive(Debug, Clone, Copy)]
 pub struct InputRouter {
     focused_capsule: Option<u32>,
     trusted_band_locked: bool,
     pending_spawn_child: Option<u32>,
     spawn_deadline_tick: SimTick,
+    last_press_target: Option<RoutedTarget>,
 }
 
 impl InputRouter {
@@ -353,9 +376,9 @@ impl InputRouter {
             trusted_band_locked: false,
             pending_spawn_child: None,
             spawn_deadline_tick: SimTick::new(0),
+            last_press_target: None,
         }
     }
-
     /// 設定是否處於可信帶系統提示 / 螢幕鎖定狀態。
     pub fn set_trusted_lock(
         &mut self,
@@ -368,7 +391,6 @@ impl InputRouter {
         self.trusted_band_locked = locked;
         Ok(())
     }
-
     /// 殼層授權直接切換焦點。
     pub fn grant_focus(
         &mut self,
@@ -381,8 +403,7 @@ impl InputRouter {
         self.focused_capsule = Some(target_capsule);
         Ok(())
     }
-
-    /// 登記剛啟動的子程序，賦予 `SPAWN_FOCUS_WINDOW_TICKS`（5 秒）焦點領取窗口。
+    /// 登記剛啟動的子程序，賦予 SPAWN_FOCUS_WINDOW_TICKS（5 秒）焦點領取窗口。
     pub fn register_spawn_window(
         &mut self,
         caller_caps: UiSurfaceCap,
@@ -425,8 +446,7 @@ impl InputRouter {
         }
         false
     }
-
-    /// `arctyplance` 熔斷聯動：立即收回被隔離膠囊持有的輸入焦點與待領取視窗。
+    /// arctyplance 熔斷聯動：立即收回被隔離膠囊持有的輸入焦點與待領取視窗。
     pub fn revoke_capsule_focus(&mut self, target_capsule: u32) {
         if self.focused_capsule == Some(target_capsule) {
             self.focused_capsule = None;
@@ -434,11 +454,17 @@ impl InputRouter {
         if self.pending_spawn_child == Some(target_capsule) {
             self.pending_spawn_child = None;
         }
+        if let Some(RoutedTarget::FocusedWindow { capsule_id }) = self.last_press_target
+            && capsule_id == target_capsule
+        {
+            self.last_press_target = None;
+        }
     }
-
     /// 排空並路由單筆底層輸入事件（僅限持有 INPUT_RAW_DRAIN 的唯一路由器呼叫）。
+    ///
+    /// 遵循 NØNOS 10.3 契約：按鍵釋放（pressed == false）精準歸還給原收到按下的視窗。
     pub fn route_input(
-        &self,
+        &mut self,
         drainer_caps: UiSurfaceCap,
         event: RawInputEvent,
     ) -> Result<RoutedTarget, UiGateError> {
@@ -454,20 +480,27 @@ impl InputRouter {
                     shell_capsule: SYSTEM_SHELL_CAPSULE,
                 })
             }
-
             RawInputEvent::StandardKey {
                 key_code: _,
-                pressed: _,
+                pressed,
             } => {
-                if self.trusted_band_locked {
-                    return Ok(RoutedTarget::SystemShell {
+                if !pressed && let Some(prev_target) = self.last_press_target.take() {
+                    return Ok(prev_target);
+                }
+                let target = if self.trusted_band_locked {
+                    RoutedTarget::SystemShell {
                         shell_capsule: SYSTEM_SHELL_CAPSULE,
-                    });
+                    }
+                } else {
+                    match self.focused_capsule {
+                        Some(id) => RoutedTarget::FocusedWindow { capsule_id: id },
+                        None => RoutedTarget::DroppedUnfocused,
+                    }
+                };
+                if pressed {
+                    self.last_press_target = Some(target);
                 }
-                match self.focused_capsule {
-                    Some(id) => Ok(RoutedTarget::FocusedWindow { capsule_id: id }),
-                    None => Ok(RoutedTarget::DroppedUnfocused),
-                }
+                Ok(target)
             }
         }
     }
@@ -489,7 +522,7 @@ impl InputRouter {
             Some(_) | None => Err(UiGateError::AccessDenied),
         }
     }
-    /// 根據強型別剪貼簿操作映射對應的能力位並執行鑑權
+    /// 根據強型別剪貼簿操作映射對應的能力位並執行鑑權。
     pub fn authorize_clipboard_op(
         &self,
         caller_capsule: u32,
@@ -523,8 +556,7 @@ pub const fn authorize_tool_spawn(
     }
     Ok(requested_child_caps)
 }
-
-/// 檢查膠囊是否獲准擷取一般應用層畫面（強制排除 `z >= 0x4000_0000` 可信帶）。
+/// 檢查膠囊是否獲准擷取一般應用層畫面（強制排除 z >= 0x4000_0000 可信帶）。
 #[inline]
 pub const fn authorize_screen_capture(
     caller_caps: UiSurfaceCap,
@@ -538,11 +570,9 @@ pub const fn authorize_screen_capture(
     }
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn trusted_band_and_anti_probing_surface_registry() {
         let mut reg = SurfaceRegistry::new();
@@ -575,22 +605,33 @@ mod tests {
         assert_eq!(reg.share_surface(42, mod_caps, mod_surf, 99), Ok(()));
         assert_eq!(reg.map_surface(99, mod_caps, mod_surf), Ok(10));
     }
-
     #[test]
-    fn input_router_enforces_reserved_chords_and_spawn_focus_window() {
+    fn owner_layer_limit_enforces_max_16_layers() {
+        let mut reg = SurfaceRegistry::new();
+        let mod_caps = UiSurfaceCap::UI_SURFACE_CREATE;
+        let mut i = 0u32;
+        while i < MAX_LAYERS_PER_OWNER as u32 {
+            assert!(reg.create_surface(42, mod_caps, i).is_ok());
+            i += 1;
+        }
+        assert_eq!(
+            reg.create_surface(42, mod_caps, 99),
+            Err(UiGateError::OwnerLayerLimitReached)
+        );
+    }
+    #[test]
+    fn input_router_enforces_reserved_chords_key_release_and_spawn_focus_window() {
         let mut router = InputRouter::new();
         let shell_caps = UiSurfaceCap::INPUT_RAW_DRAIN
             | UiSurfaceCap::INPUT_FOCUS_GRANT
             | UiSurfaceCap::INPUT_RESERVED_CHORD
             | UiSurfaceCap::UI_SPAWN_WINDOW
             | UiSurfaceCap::UI_TRUSTED_BAND_SUBMIT;
-
         // 1. 登記子程序 77 於 tick=1000 啟動（5 秒視窗截止於 tick=1500）
         assert_eq!(
             router.register_spawn_window(shell_caps, 77, SimTick::new(1000)),
             Ok(())
         );
-        // 超時後 (tick=1501) 領取焦點必須被拒絕
         assert_eq!(
             router.claim_spawn_focus(77, SimTick::new(1501)),
             Err(UiGateError::FocusWindowExpired)
@@ -601,7 +642,7 @@ mod tests {
             Ok(())
         );
         assert_eq!(router.claim_spawn_focus(77, SimTick::new(1200)), Ok(()));
-        // 3. 一般按鍵送往聚焦視窗 77，但保留和弦必須直通系統殼層
+        // 3. 一般按鍵送往聚焦視窗 77；即使中途焦點轉給 88，按鍵釋放仍歸還給 77
         assert_eq!(
             router.route_input(
                 shell_caps,
@@ -612,30 +653,39 @@ mod tests {
             ),
             Ok(RoutedTarget::FocusedWindow { capsule_id: 77 })
         );
+        assert_eq!(router.grant_focus(shell_caps, 88), Ok(()));
+        assert_eq!(
+            router.route_input(
+                shell_caps,
+                RawInputEvent::StandardKey {
+                    key_code: 30,
+                    pressed: false
+                }
+            ),
+            Ok(RoutedTarget::FocusedWindow { capsule_id: 77 })
+        );
+        // 4. 保留和弦直通系統殼層，且非聚焦視窗 77 嘗試讀取剪貼簿必須被拒絕
         assert_eq!(
             router.route_input(shell_caps, RawInputEvent::ReservedChord { chord_code: 1 }),
             Ok(RoutedTarget::SystemShell {
                 shell_capsule: SYSTEM_SHELL_CAPSULE
             })
         );
-        // 4. 非聚焦視窗 88 嘗試讀取剪貼簿必須被拒絕
         assert_eq!(
             router.authorize_clipboard(
-                88,
+                77,
                 UiSurfaceCap::CLIPBOARD_READ,
                 UiSurfaceCap::CLIPBOARD_READ
             ),
             Err(UiGateError::AccessDenied)
         );
     }
-
     #[test]
     fn revoke_capsule_surfaces_and_focus_on_lance_trip() {
         let mut reg = SurfaceRegistry::new();
         let mut router = InputRouter::new();
         let mod_caps = UiSurfaceCap::UI_SURFACE_CREATE | UiSurfaceCap::UI_SURFACE_MAP;
         let shell_caps = UiSurfaceCap::INPUT_FOCUS_GRANT | UiSurfaceCap::INPUT_RAW_DRAIN;
-
         let Ok(s1) = reg.create_surface(55, mod_caps, 10) else {
             return;
         };
@@ -643,11 +693,9 @@ mod tests {
             return;
         };
         assert_eq!(router.grant_focus(shell_caps, 55), Ok(()));
-
         // 模擬 arctyplance 熔斷膠囊 55 -> 表面與焦點同步收回
         assert_eq!(reg.revoke_capsule_surfaces(55), 2);
         router.revoke_capsule_focus(55);
-
         assert_eq!(
             reg.map_surface(55, mod_caps, s1),
             Err(UiGateError::AccessDenied)

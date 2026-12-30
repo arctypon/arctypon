@@ -1,0 +1,18 @@
+[package]
+name = "arctypon-app"
+version = "0.1.0"
+edition = "2021"
+description = "Arctypon V2 unified application capsule runtime (Capsule = rhai{app})"
+
+[features]
+default = []
+compiler = ["arctypon-runtime/compiler"]
+
+[dependencies]
+arctypon-types = { path = "../arctypon-types" }
+arctypon-abi = { path = "../arctypon-abi" }
+arctypon-runtime = { path = "../arctypon-runtime" }
+arctypon-capsule = { path = "../arctypon-capsule" }
+
+[lints]
+workspace = true

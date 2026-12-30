@@ -2,13 +2,34 @@
 //! Bare-metal QEMU kernel integration task for `.apack` datapack mounting,
 //! capability enforcement, Rhai Grain bytecode execution, and `arctypon-save`.
 
+use crate::pulse_lance::{DeterministicIpcBus, PulseLanceCoordinator, ScheduledCapsule};
 use arctypon_abi::{Cap, CapabilityMask, KernelCapability, PermReadDatapack};
 use arctypon_runtime::{ArctyponVm, VmConfig};
 use arctypon_save::{decode_snapshot, encode_snapshot_vec};
 use arctypon_sim::{SimKernelHost, SimState, StepInput};
 use arctypon_types::datapack::{PACK_FORMAT_VERSION, PACK_MAGIC};
 use arctypon_types::{ActorId, ArctyponError, CellId, EntryKind, Fixed, ResourceId, Seed, SimTick};
+use arctypon_ui_gate::{InputRouter, SurfaceRegistry};
 use ostd::prelude::*;
+
+/// 實時多膠囊確定性單步推進管線（供主迴圈與子系統呼叫）：
+/// 1. 推進 `arctypulse` 心跳租約檢查與 `InputRouter` 焦點超時回收。
+/// 2. 依確定性槽位順序對所有 `Healthy` 膠囊執行 `.rgrn` 步進，並將訊息注入 `DeterministicIpcBus`。
+/// 3. 回傳 `(timed_out_capsules, stepped_capsules)`。
+pub fn step_scheduled_capsules(
+    vm: &ArctyponVm,
+    now: SimTick,
+    coord: &mut PulseLanceCoordinator,
+    capsules: &[ScheduledCapsule<'_>],
+    ipc_bus: &mut DeterministicIpcBus,
+    surface_registry: &mut SurfaceRegistry,
+    input_router: &mut InputRouter,
+) -> (usize, usize) {
+    let timed_out = coord.advance_tick(now, input_router);
+    let stepped =
+        coord.step_capsule_with_guard(vm, now, capsules, ipc_bus, surface_registry, input_router);
+    (timed_out, stepped)
+}
 
 /// Pack a single resource entry into a stack-allocated `.apack` byte buffer.
 fn build_single_entry_apack(
